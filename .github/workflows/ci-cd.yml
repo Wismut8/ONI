@@ -1,0 +1,119 @@
+name: ONI Microservices CI/CD
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master, develop]
+  pull_request:
+    branches: [main, master, develop]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  stage_dev:
+    name: CI (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [account, auth, transaction]
+    defaults:
+      run:
+        working-directory: ./${{ matrix.service }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: '${{ matrix.service }}/package-lock.json'
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Unit tests
+        run: npm run test
+
+      - name: Build
+        run: npm run build
+
+  stage_docker:
+    name: Docker Compose & Image Build
+    needs: stage_dev
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Prepare CI environment files
+        run: |
+          cp .env.example .env
+          cp .env.account.example .env.account
+          cp .env.auth.example .env.auth
+          cp .env.transaction.example .env.transaction
+          cp account/docker/.env.example account/docker/.env
+
+      - name: Validate Docker Compose configs
+        run: |
+          docker compose -f docker-compose.yaml config --quiet
+          docker compose -f account/docker/docker-compose.yml config --quiet
+
+      - name: Build service Docker images
+        run: docker compose -f docker-compose.yaml build
+
+  stage_deploy:
+    name: CD (Publish & Deploy)
+    needs: stage_docker
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && vars.ENABLE_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push images to GHCR
+        run: |
+          REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          SHORT_SHA="${GITHUB_SHA::7}"
+
+          for svc in account auth transaction; do
+            docker build -t "ghcr.io/${REPO_LOWER}/${svc}:latest" -t "ghcr.io/${REPO_LOWER}/${svc}:${SHORT_SHA}" "./${svc}"
+            docker push "ghcr.io/${REPO_LOWER}/${svc}:latest"
+            docker push "ghcr.io/${REPO_LOWER}/${svc}:${SHORT_SHA}"
+          done
+
+          for svc in account transaction; do
+            docker build -f "./${svc}/Dockerfile.migration" -t "ghcr.io/${REPO_LOWER}/${svc}-migration:latest" -t "ghcr.io/${REPO_LOWER}/${svc}-migration:${SHORT_SHA}" "./${svc}"
+            docker push "ghcr.io/${REPO_LOWER}/${svc}-migration:latest"
+            docker push "ghcr.io/${REPO_LOWER}/${svc}-migration:${SHORT_SHA}"
+          done
+
+      - name: Deploy via SSH
+        if: vars.ENABLE_SSH_DEPLOY == 'true'
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          script: |
+            cd "${{ vars.DEPLOY_PATH }}"
+            docker compose pull
+            docker compose up -d --build
+            docker image prune -f
